@@ -1,0 +1,181 @@
+-- Some users have locale set from ox_lib v2
+if GetResourceKvpInt('reset_locale') ~= 1 then
+    DeleteResourceKvp('locale')
+    SetResourceKvpInt('reset_locale', 1)
+end
+
+---@generic T
+---@param fn fun(key): unknown
+---@param key string
+---@param default? T
+---@return T
+local function safeGetKvp(fn, key, default)
+    local ok, result = pcall(fn, key)
+
+    if not ok then
+        return DeleteResourceKvp(key)
+    end
+
+    return result or default
+end
+
+-- Handle both string and integer convar values for dark mode
+local function getDarkModeConvar()
+    local convarValue = GetConvar('ox:darkMode', '1')
+    if convarValue == 'true' or convarValue == '1' or convarValue == 'yes' then
+        return 1
+    elseif convarValue == 'false' or convarValue == '0' or convarValue == 'no' then
+        return 0
+    else
+        -- Try to parse as integer
+        local numValue = tonumber(convarValue)
+        return numValue and (numValue ~= 0 and 1 or 0) or 1
+    end
+end
+
+-- GetResourceKvpInt returns 0 (not nil) for an unset key, so safeGetKvp's
+-- "result or default" can never fall through to the default for int/bool
+-- kvps. 'dark_mode_set' marks whether the player has explicitly chosen a
+-- value; until then the ox:darkMode convar (server.cfg) wins.
+local darkModeExplicitlySet = safeGetKvp(GetResourceKvpInt, 'dark_mode_set') == 1
+
+local settings = {
+    default_locale = GetConvar('ox:locale', 'en'),
+    -- GetResourceKvpString genuinely returns nil for an unset key (unlike
+    -- GetResourceKvpInt), so safeGetKvp's "result or default" correctly
+    -- falls through to the ox:notificationPosition convar (server.cfg)
+    -- until the player explicitly picks a position via /ox_lib.
+    notification_position = safeGetKvp(GetResourceKvpString, 'notification_position', GetConvar('ox:notificationPosition', 'bottom-right')),
+    notification_audio = safeGetKvp(GetResourceKvpInt, 'notification_audio') == 1,
+    dark_mode = darkModeExplicitlySet and (safeGetKvp(GetResourceKvpInt, 'dark_mode') == 1) or (getDarkModeConvar() == 1),
+    disable_animations = safeGetKvp(GetResourceKvpInt, 'disable_animations') == 1
+}
+
+local userLocales = GetConvarInt('ox:userLocales', 1) == 1
+
+settings.locale = userLocales and safeGetKvp(GetResourceKvpString, 'locale') or settings.default_locale
+
+local function set(key, value)
+    if settings[key] == value then return false end
+
+    settings[key] = value
+    local valueType = type(value)
+
+    if valueType == 'nil' then
+        DeleteResourceKvp(key)
+    elseif valueType == 'string' then
+        SetResourceKvp(key, value)
+    elseif valueType == 'table' then
+        SetResourceKvp(key, json.encode(value))
+    elseif valueType == 'number' then
+        SetResourceKvpInt(key, value)
+    elseif valueType == 'boolean' then
+        SetResourceKvpInt(key, value and 1 or 0)
+    else
+        return false
+    end
+
+    return true
+end
+
+RegisterCommand('ox_lib', function()
+    local inputSettings = {
+        {
+            type = 'checkbox',
+            label = locale('ui.settings.notification_audio'),
+            checked = settings.notification_audio,
+        },
+        {
+            type = 'checkbox',
+            label = 'Dark Mode',
+            description = 'Enable dark mode for ox_lib UI components',
+            checked = settings.dark_mode,
+        },
+        {
+            type = 'checkbox',
+            label = 'Disable open/close animations',
+            description = 'Disable opening and closing animations for all ox_lib components',
+            checked = settings.disable_animations,
+        },
+        {
+            type = 'select',
+            label = locale('ui.settings.notification_position'),
+            options = {
+                { label = locale('ui.position.top-right'),    value = 'top-right' },
+                { label = locale('ui.position.top'),          value = 'top' },
+                { label = locale('ui.position.top-left'),     value = 'top-left' },
+                { label = locale('ui.position.center-right'), value = 'center-right' },
+                { label = locale('ui.position.center-left'),  value = 'center-left' },
+                { label = locale('ui.position.bottom-right'), value = 'bottom-right' },
+                { label = locale('ui.position.bottom'),       value = 'bottom' },
+                { label = locale('ui.position.bottom-left'),  value = 'bottom-left' },
+            },
+            default = settings.notification_position,
+            required = true,
+            icon = 'message',
+        },
+    }
+
+    if userLocales then
+        table.insert(inputSettings,
+            {
+                type = 'select',
+                label = locale('ui.settings.locale'),
+                searchable = true,
+                description = locale('ui.settings.locale_description', settings.locale),
+                options = GlobalState['ox_lib:locales'],
+                default = settings.locale,
+                required = true,
+                icon = 'book',
+            })
+    end
+
+    local input = lib.inputDialog(locale('settings'), inputSettings) --[[@as table?]]
+
+    if not input then return end
+
+    ---@type boolean, boolean, boolean, string, string
+    local notification_audio, dark_mode, disable_animations, notification_position, locale = table.unpack(input)
+
+    if userLocales and set('locale', locale) then lib.setLocale(locale) end
+
+    set('notification_position', notification_position)
+    set('notification_audio', notification_audio)
+    set('dark_mode', dark_mode)
+    SetResourceKvpInt('dark_mode_set', 1)
+    set('disable_animations', disable_animations)
+    
+    -- Always refresh NUI config after settings change
+    SendNUIMessage({
+        action = 'refreshConfig',
+        data = {
+            primaryColor = GetConvar('ox:primaryColor', 'red'),
+            primaryShade = GetConvarInt('ox:primaryShade', 8),
+            darkMode = dark_mode,  -- Use the new value directly
+            disableAnimations = disable_animations,
+            notificationAudio = notification_audio
+        }
+    })
+    
+    -- Trigger event for other resources to update their theme
+    TriggerEvent('ox_lib:settingsChanged', {
+        darkMode = dark_mode,
+        notificationAudio = notification_audio,
+        disableAnimations = disable_animations,
+        notificationPosition = notification_position,
+        locale = locale
+    })
+end)
+
+-- Export function to get current settings
+function getCurrentSettings()
+    return {
+        darkMode = settings.dark_mode,
+        notificationAudio = settings.notification_audio,
+        disableAnimations = settings.disable_animations,
+        notificationPosition = settings.notification_position,
+        locale = settings.locale
+    }
+end
+
+return settings
